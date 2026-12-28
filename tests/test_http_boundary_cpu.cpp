@@ -73,6 +73,8 @@ struct Backend {
     std::atomic<bool> last_had_progress_cb{false};
     GenerateRequest last;             // copy of the most recent request
     std::vector<int> script;          // token ids to emit instead of `tokens` x id 0 (guarded by mu)
+    std::vector<std::vector<double>> score_logits_queue; // per-call raw logits for /v1/systemone (guarded by mu)
+    std::vector<GenerateRequest> history;                // every request observed since reset (guarded by mu)
     std::mutex mu;
 
     void reset() {
@@ -85,13 +87,23 @@ struct Backend {
         last_had_progress_cb = false;
         std::lock_guard lock(mu);
         script.clear();
+        score_logits_queue.clear();
+        history.clear();
     }
     GenerateStats run(const GenerateRequest& req, const TokenCallback& cb) {
         std::vector<int> ids;
+        std::vector<double> slot_logits;
+        bool has_slot_logits = false;
         {
             std::lock_guard lock(mu);
             last = req;
+            history.push_back(req);
             ids = script;
+            if (!score_logits_queue.empty()) {
+                slot_logits = std::move(score_logits_queue.front());
+                score_logits_queue.erase(score_logits_queue.begin());
+                has_slot_logits = true;
+            }
         }
         last_had_progress_cb = static_cast<bool>(req.on_prompt_progress);
         ++calls;
@@ -116,7 +128,8 @@ struct Backend {
             if (token_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(token_ms));
             ++s.completion_tokens;
             const int token = ids.empty() ? 0 : ids[(size_t)i];
-            const xe2::TokenLogprobInfo report{token, -0.5, {}};
+            xe2::TokenLogprobInfo report{token, -0.5, {}};
+            if (req.sampling.has_score_tokens() && has_slot_logits) report.score_logits = slot_logits;
             if (!cb(token, req.sampling.reports_logprobs() ? &report : nullptr)) break;
         }
         s.finish_reason = s.completion_tokens >= req.max_tokens ? "length" : "stop";
@@ -1801,6 +1814,148 @@ int main() {
                 if (!is_cascade3) {
                     g_backend.reset();
                     test_stop_logprobs(port, id.think_end, merged);
+                }
+            });
+        }
+        {
+            HttpServerConfig cfg;
+            cfg.model_family = "qwen4";
+            cfg.prefix_cache = true;
+            with_server(nh, cfg, [](int port) {
+                // /v1/models advertises TypeSafe `models` list + x-typesafe-request-id header.
+                {
+                    Client c(port);
+                    c.send("GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                    const std::string r = c.response();
+                    check(status_of(r) == "HTTP/1.1 200 OK" &&
+                              has(body_of(r), "\"models\":[{\"name\":\"stub\"") &&
+                              header_of(r, "x-typesafe-request-id").rfind("req_", 0) == 0,
+                          "GET /v1/models carries TypeSafe models list and x-typesafe-request-id", r);
+                }
+                // /v1/capabilities advertises systemone protocol & endpoint.
+                {
+                    Client c(port);
+                    c.send("GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                    const std::string r = c.response();
+                    check(status_of(r) == "HTTP/1.1 200 OK" &&
+                              has(body_of(r), "\"systemone\"") && has(body_of(r), "\"/v1/systemone\""),
+                          "GET /v1/capabilities advertises /v1/systemone", body_of(r));
+                }
+                // Full mixed batch: noul + choice + score + singleton (skips backend).
+                {
+                    g_backend.reset();
+                    g_backend.cached = 10;
+                    {
+                        std::lock_guard lock(g_backend.mu);
+                        g_backend.score_logits_queue = {
+                            {2.0, 0.0},       // noul
+                            {0.2, 1.5, -0.5}, // choice
+                            {-1.0, 0.5, 0.5}, // score
+                        };
+                    }
+                    const std::string r = request(port, "/v1/systemone", R"({
+                        "model": "stub",
+                        "state": "Customer was double-billed on invoice #42 and wants a refund today.",
+                        "temperature": 0.0,
+                        "questions": {
+                            "billing": {"type": "noul", "instructions": "About billing?", "assets": null},
+                            "team": {"type": "choice", "instructions": "Route team", "criteria": {"sales": null, "billing": "Charges", "tech": "Bugs"}},
+                            "urgency": {"type": "score", "instructions": "Urgency?", "criteria": ["Low", "Medium", "High"]},
+                            "only_one": {"type": "choice", "criteria": {"sole": null}}
+                        }
+                    })");
+                    check(status_of(r) == "HTTP/1.1 200 OK", "POST /v1/systemone returns 200 OK", r);
+                    check(header_of(r, "x-typesafe-request-id").rfind("req_", 0) == 0,
+                          "POST /v1/systemone returns x-typesafe-request-id header", r);
+                    check(header_of(r, "X-Xe-Exact") == "true", "POST /v1/systemone sets X-Xe-Exact: true", r);
+                    check(g_backend.calls == 3, "singleton question skips inference (3 backend calls for 4 questions)");
+                    const JsonVal j = JsonParser::parse_document(body_of(r));
+                    check(j.at("model").str == "stub" &&
+                              j.at("usage").at("output_tokens").as_int() == 0 &&
+                              j.at("usage").at("input_tokens").as_int() > 0,
+                          "POST /v1/systemone response has model and input-only usage", body_of(r));
+                    check(j.at("answers").at("billing").at("type").str == "noul" &&
+                              j.at("answers").at("billing").at("noul").num > 0.85,
+                          "noul answer reflects raw logit softmax", body_of(r));
+                    check(j.at("answers").at("team").at("choice").str == "billing" &&
+                              j.at("answers").at("team").at("confidence").num > 0.2,
+                          "choice answer selects winning label and concentration", body_of(r));
+                    check(j.at("answers").at("urgency").at("type").str == "score" &&
+                              j.at("answers").at("urgency").at("score").num > 1.0 &&
+                              j.at("answers").at("urgency").at("legend").at("2").str == "High",
+                          "score answer computes weighted mean and legend", body_of(r));
+                    check(j.at("answers").at("only_one").at("choice").str == "sole" &&
+                              j.at("answers").at("only_one").at("probabilities").at("sole").num == 1.0,
+                          "singleton choice answers 1.0 without inference", body_of(r));
+                    {
+                        std::lock_guard lock(g_backend.mu);
+                        check(g_backend.history.size() == 3 &&
+                                  g_backend.history[0].max_tokens == 1 &&
+                                  !g_backend.history[0].stop_on_eos &&
+                                  g_backend.history[0].sampling.score_token_ids.size() == 2 &&
+                                  g_backend.history[1].sampling.score_token_ids.size() == 3 &&
+                                  g_backend.history[0].system_prefix_tokens > 0 &&
+                                  g_backend.history[0].system_prefix_tokens == g_backend.history[1].system_prefix_tokens,
+                              "systemone dispatches max_tokens=1, stop_on_eos=false, exact slot IDs, and shared state prefix");
+                    }
+                }
+                // 422 validation errors collect all issues and never hit backend.
+                {
+                    g_backend.reset();
+                    const std::string r = request(port, "/v1/systemone", R"({
+                        "model": "wrong-model",
+                        "state": "x",
+                        "assets": [],
+                        "questions": {"q": {"type": "bogus"}}
+                    })");
+                    check(status_of(r) == "HTTP/1.1 422 Unprocessable Entity" &&
+                              has(body_of(r), "\"detail\":[") &&
+                              has(body_of(r), "\"model\"") && has(body_of(r), "\"assets\"") &&
+                              header_of(r, "x-typesafe-request-id").rfind("req_", 0) == 0,
+                          "POST /v1/systemone returns 422 with FastAPI detail array", r);
+                    check(g_backend.calls == 0, "422 validation never touches backend");
+                }
+                // 415 on compressed Content-Encoding or multipart/form-data.
+                {
+                    Client c(port);
+                    const std::string payload = R"({"model":"stub","state":"x","questions":{"q":{"type":"noul"}}})";
+                    c.send("POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                           "Content-Encoding: gzip\r\nContent-Length: " + std::to_string(payload.size()) +
+                           "\r\nConnection: close\r\n\r\n" + payload);
+                    const std::string r = c.response();
+                    check(status_of(r) == "HTTP/1.1 415 Unsupported Media Type" && has(body_of(r), "compression=False"),
+                          "POST /v1/systemone rejects Content-Encoding: gzip with 415", r);
+                }
+                // 500 model_result_invalid when backend returns non-finite or missing logits.
+                {
+                    g_backend.reset();
+                    {
+                        std::lock_guard lock(g_backend.mu);
+                        g_backend.score_logits_queue = {{1.0, std::numeric_limits<double>::quiet_NaN()}};
+                    }
+                    const std::string r = request(port, "/v1/systemone",
+                        R"({"model":"stub","state":"x","questions":{"q":{"type":"noul"}}})");
+                    check(status_of(r) == "HTTP/1.1 500 Internal Server Error" &&
+                              has(body_of(r), "model_result_invalid"),
+                          "POST /v1/systemone fails closed with 500 model_result_invalid on NaN logits", r);
+                }
+                // 504 shared deadline stops remaining questions cleanly.
+                {
+                    g_backend.reset();
+                    g_backend.token_ms = 80;
+                    {
+                        std::lock_guard lock(g_backend.mu);
+                        g_backend.score_logits_queue = {{1.0, 0.0}, {1.0, 0.0}, {1.0, 0.0}};
+                    }
+                    const std::string r = request(port, "/v1/systemone", R"({
+                        "model": "stub",
+                        "state": "x",
+                        "timeout": 0.05,
+                        "questions": {"a": {"type": "noul"}, "b": {"type": "noul"}, "c": {"type": "noul"}}
+                    })");
+                    check(status_of(r) == "HTTP/1.1 504 Gateway Timeout" && has(body_of(r), "request_timeout"),
+                          "POST /v1/systemone enforces shared timeout with 504", r);
+                    check(g_backend.calls == 1, "expired timeout skips unstarted questions");
                 }
             });
         }

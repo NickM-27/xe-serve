@@ -2577,7 +2577,7 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
         if (stop_on_eos && eos_ids.count(next_tok)) break;
         if (io.should_abort()) break;
         ++gen;
-        if (io.on_token && !io.on_token(next_tok, nullptr)) break;
+        if (io.on_token && !io.on_token(next_tok, sampler.logprobs(sp))) break;
         if (gen >= max_tokens || engine.pos() >= engine.max_seq()) break;
 
         if (use_dfly && engine.dfly() && !engine.dfly()->backoff().blocked() &&
@@ -2801,7 +2801,7 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
     gen.reserve((size_t)std::min(engine.max_seq_, std::max(1, max_tokens)));
     gen.push_back(first_tok);
     bool hit_eos = false;
-    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
     if (!io.quiet) {
         xe2::core::xe_print_sampling_banner({sp.temperature, sp.top_p, sp.min_p, false, sp.top_k, sp.seed,
             do_sample ? "sampled: deterministic DFlash2 drafts, exact target row samples" : "greedy: exact argmax verify"});
@@ -2933,7 +2933,7 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
         }
         if (!hit_eos && (int)gen.size() < max_tokens) {
             gen.push_back(bonus);
-            emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
+            emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos, n_acc == 0 ? sampler.logprobs(sp) : nullptr);
         }
         pos += 1 + n_acc;
         cur_tok = bonus;

@@ -4773,7 +4773,7 @@ int Hy41Engine::sample_from_logits(const SamplingParams& sp, Sampler& sampler, s
     }
 
     const bool is_greedy = (sp.temperature <= 0.0f);
-    if (is_greedy && !sp.has_penalties() && sp.suppressed_token_id < 0) {
+    if (is_greedy && !sp.has_penalties() && !sp.reports_logprobs() && sp.suppressed_token_id < 0) {
         if (tp_plan_.tp_size > 1) {
             const int n_wg = (V + 255) / 256;
             l0_.launch(k_topk_s1_, (uint32_t)n_wg, 1, 1, 256, 1, 1,

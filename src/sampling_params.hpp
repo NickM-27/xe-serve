@@ -37,9 +37,14 @@ struct SamplingParams {
     int repetition_guard_window = 64; // tokens remembered for the repetition guard (>= 16)
     float max_generation_seconds = 0.0f;
     static constexpr size_t kMaxLogitBias = 1024;
+    static constexpr size_t kMaxScoreTokens = 255;
     std::vector<std::pair<int32_t, float>> logit_bias; // sorted, unique token IDs
+    // Raw last-position logits to report for declared token IDs (used by POST /v1/systemone).
+    // Empty on ordinary generation requests so the warm decode hot path performs zero extra work.
+    std::vector<int32_t> score_token_ids;
 
-    bool reports_logprobs() const { return logprob_top >= 0; }
+    bool has_score_tokens() const { return !score_token_ids.empty(); }
+    bool reports_logprobs() const { return logprob_top >= 0 || !score_token_ids.empty(); }
     bool has_history_penalties() const {
         return presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f;
     }

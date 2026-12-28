@@ -209,6 +209,7 @@ SUITES = [
     cpp("test_agentic_turbo_loop_cpu", srcs=TOK + STRUCT),
     cpp("test_gemma4_dense_cpu", srcs=TOK),
     cpp("test_reasoning_splitter_cpu", srcs=TOK),
+    cpp("test_systemone_api_cpu", srcs=TOK, opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_unicode_number_cpu"),
     cpp("test_structured_output", srcs=TOK + STRUCT),
     cpp("test_structured_hardening_cpu", srcs=TOK + STRUCT),

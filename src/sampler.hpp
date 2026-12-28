@@ -451,7 +451,7 @@ public:
             build_dist(logits, V, p, suppress_id);
             choice = draw_from_active();
         }
-        if (p.reports_logprobs()) set_token_logprobs(report_, choice, p.logprob_top, logits, V);
+        if (p.reports_logprobs()) record_sample_logprobs(report_, choice, logits, V, p.logprob_top, p.score_token_ids);
         return record(choice, p);
     }
 

@@ -17,6 +17,7 @@
 #include "json_mini.hpp"
 #include "response_history.hpp"
 #include "responses_api.hpp"
+#include "systemone_api.hpp"
 #include "tool_loop_guard.hpp"
 #include "web_ui_asset.hpp"
 
@@ -126,7 +127,8 @@ std::string build_cors_headers(const std::string& cors_origin, const std::string
                 ? "Access-Control-Max-Age: 600\r\nVary: Access-Control-Request-Headers\r\n"
                 : "Access-Control-Expose-Headers: X-Xe-Exact, X-Xe-Exact-Reason, X-Xe-Cache-Status, "
                   "X-Xe-Cache-Matched, X-Xe-Cache-Miss-Pos, X-Xe-Cache-Miss-Reason, X-Xe-Context-Limit, "
-                  "X-Xe-Context-Used, X-Xe-Context-Remaining, X-Xe-Context-Pressure, X-Xe-Compact-Recommended\r\n");
+                  "X-Xe-Context-Used, X-Xe-Context-Remaining, X-Xe-Context-Pressure, X-Xe-Compact-Recommended, "
+                  "x-typesafe-request-id\r\n");
 }
 
 bool send_http_body(int fd, int status, const char* status_text, const std::string& body,
@@ -265,7 +267,7 @@ void send_http_error(int fd, int status, const char* status_text, const std::str
 
 // 401 for a missing or wrong API key. One message for both cases: the response must not tell a
 // caller whether a key was close.
-void send_http_unauthorized(int fd, const std::string& cors_origin) {
+void send_http_unauthorized(int fd, const std::string& cors_origin, const std::string& extra_headers = "") {
     const std::string body =
         "{\"error\":{\"message\":\"Missing or invalid API key (expected 'Authorization: Bearer <key>')\","
         "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}";
@@ -275,6 +277,7 @@ void send_http_unauthorized(int fd, const std::string& cors_origin) {
         << "Content-Length: " << body.size() << "\r\n"
         << "WWW-Authenticate: Bearer\r\n"
         << build_cors_headers(cors_origin)
+        << extra_headers
         << "Connection: close\r\n\r\n"
         << body;
     send_str(fd, oss.str());
@@ -2387,11 +2390,19 @@ const char* http_status_text(int status) {
         case 401: return "Unauthorized";
         case 404: return "Not Found";
         case 413: return "Payload Too Large";
+        case 415: return "Unsupported Media Type";
+        case 422: return "Unprocessable Entity";
         case 429: return "Too Many Requests";
         case 501: return "Not Implemented";
         case 503: return "Service Unavailable";
+        case 504: return "Gateway Timeout";
+        case 529: return "Overloaded";
         default: return "Internal Server Error";
     }
+}
+
+std::string systemone_request_id_header(const std::string& id) {
+    return std::string(xe2::systemone::kRequestIdHeader) + ": " + id + "\r\n";
 }
 
 void send_anthropic_error(int fd, int status, const std::string& message, const std::string& cors_origin,
@@ -3265,9 +3276,9 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     std::snprintf(ctbuf, sizeof(ctbuf), "%.2f", cb.compact_threshold);
     return std::string("{\"object\":\"capabilities\"") +
            ",\"schema_version\":" + std::to_string(XE_SERVE_CAPABILITIES_SCHEMA) +
-           ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
+           ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\",\"systemone\"]" +
            ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\","
-           "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"" +
+           "\"/v1/responses\",\"/v1/systemone\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"" +
            (residency ? ",\"/v1/residency\",\"/v1/load\",\"/v1/unload\"]" : "]") +
            ",\"model\":" + json_escape(cfg.model_id) +
            ",\"family\":" + json_escape(cfg.model_family) +
@@ -3363,7 +3374,7 @@ int run_openai_http_server(
               << "[http] Web UI: http://" << cfg.host << ":" << cfg.port << "/ui\n"
               << "[http] Endpoints: GET /ui, GET /health, GET /metrics, GET /v1/models, GET /v1/capabilities, "
                  "POST /tokenize, POST /detokenize, POST /v1/chat/completions, POST /v1/completions, "
-                 "POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses\n"
+                 "POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses, POST /v1/systemone\n"
               << std::flush;
     if (!cfg.api_key.empty()) {
         std::cout << "[http] API key required on all API routes except /health and /ui (Authorization: Bearer <key> or x-api-key)\n" << std::flush;
@@ -3391,9 +3402,13 @@ int run_openai_http_server(
         (cfg.vision && cfg.vision_probe ? ",\"image\"" : "") +
         "],\"output_modalities\":[\"text\"]}}";
     const std::string models_list =
-        "{\"object\":\"list\",\"data\":[" + model_info + "],\"has_more\":false}";
+        "{\"object\":\"list\",\"data\":[" + model_info + "],\"models\":[{\"name\":" +
+        json_escape(cfg.model_id) +
+        ",\"description\":\"xe-serve resident model\",\"release_date\":\"\"}],\"has_more\":false}";
 
     StructuredVocabCache structured_vocab_cache;
+    std::once_flag systemone_slots_once;
+    std::vector<xe2::systemone::Slot> systemone_slots;
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
                                                               cfg.kv_pool_exhausted, cfg.queue_wait, cfg.moe_metrics,
                                                               cfg.prefix_cache_idle_persist);
@@ -3435,6 +3450,11 @@ int run_openai_http_server(
             }
         } guard{conn_mu, active_conns, last_activity};
 
+        const bool is_systemone = (req.path == "/v1/systemone");
+        const bool wants_ts_req_id =
+            is_systemone || req.path == "/v1/models" || req.path.rfind("/v1/models/", 0) == 0;
+        const std::string ts_req_hdr =
+            wants_ts_req_id ? systemone_request_id_header(xe2::systemone::make_request_id()) : std::string{};
         bool sse_started = false;
         // Every backend failure goes through here first: the client may only see it as an event inside
         // a 200 stream, so the server has to log and count it itself.
@@ -3449,7 +3469,7 @@ int run_openai_http_server(
                 // chunk can treat a failed request as complete.
                 send_str(cfd, "data: " + xe2::responses::error_body(message, "server_error", code) + "\n\n");
             } else {
-                send_openai_error(cfd, 500, message, "server_error", code, cfg.cors_origin);
+                send_openai_error(cfd, 500, message, "server_error", code, cfg.cors_origin, ts_req_hdr);
             }
         };
         try {
@@ -3473,7 +3493,7 @@ int run_openai_http_server(
                 if (req.path.rfind("/v1/messages", 0) == 0) {
                     send_anthropic_error(cfd, 401, "invalid x-api-key", cfg.cors_origin);
                 } else {
-                    send_http_unauthorized(cfd, control ? "" : cfg.cors_origin);
+                    send_http_unauthorized(cfd, control ? "" : cfg.cors_origin, ts_req_hdr);
                 }
                 return;
             }
@@ -3505,7 +3525,13 @@ int run_openai_http_server(
             const bool tokenize = req.path == "/tokenize" || req.path == "/v1/tokenize";
             const bool detokenize = req.path == "/detokenize" || req.path == "/v1/detokenize";
             if (residency && !model && !(req.method == "POST" && (tokenize || detokenize))) {
-                send_http_error(cfd, 503, "Service Unavailable", "Model unavailable", cfg.cors_origin);
+                if (is_systemone) {
+                    send_http_json(cfd, 529, http_status_text(529),
+                                   xe2::systemone::format_error_json("Model unavailable", "server_error", "overloaded"),
+                                   cfg.cors_origin, /*keep_alive=*/false, "Retry-After: 1\r\n" + ts_req_hdr);
+                } else {
+                    send_http_error(cfd, 503, "Service Unavailable", "Model unavailable", cfg.cors_origin);
+                }
                 return;
             }
             const auto& cfg = model ? model.config() : listener;
@@ -3551,7 +3577,7 @@ int run_openai_http_server(
 
             if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/v1/models/" + cfg.model_id)) {
                 const std::string& body = req.path == "/v1/models" ? models_list : model_info;
-                reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
+                reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive, ts_req_hdr) && keep_alive;
                 return;
             }
 
@@ -4188,6 +4214,254 @@ int run_openai_http_server(
                                             cfg.cors_origin, keep_alive,
                                             gen_headers) && keep_alive;
                 }
+                return;
+            }
+
+            if (req.method == "POST" && req.path == "/v1/systemone") {
+                const auto send_s1_err = [&](int status, const std::string& message, const std::string& type,
+                                             const std::string& code = "", const std::string& extra = "") {
+                    const std::string hdrs = (status == 529 ? std::string("Retry-After: 1\r\n") : std::string{}) +
+                                             ts_req_hdr + extra;
+                    send_http_json(cfd, status, http_status_text(status),
+                                   xe2::systemone::format_error_json(message, type, code),
+                                   cfg.cors_origin, /*keep_alive=*/false, hdrs);
+                };
+
+                if (auto ce = req.headers.find("content-encoding");
+                    ce != req.headers.end() && !ce->second.empty() && to_lower_ascii(ce->second) != "identity") {
+                    send_s1_err(415,
+                                "Compressed request bodies are not supported on /v1/systemone (set compression=False)",
+                                "invalid_request_error", "invalid_request_error");
+                    return;
+                }
+                if (auto ct = req.headers.find("content-type"); ct != req.headers.end()) {
+                    const std::string low_ct = to_lower_ascii(ct->second);
+                    if (low_ct.rfind("multipart/", 0) == 0) {
+                        send_s1_err(415,
+                                    "Only application/json request bodies are supported on /v1/systemone; "
+                                    "multipart/image assets are not supported",
+                                    "invalid_request_error", "invalid_request_error");
+                        return;
+                    }
+                }
+
+                JsonVal jbody;
+                try {
+                    jbody = JsonParser::parse_document(req.body, /*unique_fields=*/false, JsonParser::Order::All);
+                } catch (const std::exception& e) {
+                    send_s1_err(400, std::string("Invalid JSON: ") + e.what(),
+                                "invalid_request_error", "invalid_request_error");
+                    return;
+                }
+                if (jbody.type != JsonVal::Object) {
+                    send_s1_err(400, "Body must be a JSON object", "invalid_request_error", "invalid_request_error");
+                    return;
+                }
+
+                xe2::systemone::ParsedRequest parsed;
+                std::vector<xe2::systemone::FieldError> details;
+                if (!xe2::systemone::validate_request(jbody, cfg.model_id, parsed, details)) {
+                    send_http_json(cfd, 422, http_status_text(422),
+                                   xe2::systemone::format_validation_error_json(details),
+                                   cfg.cors_origin, /*keep_alive=*/false, ts_req_hdr);
+                    return;
+                }
+                jbody = {};
+
+                const auto t_req_start = std::chrono::steady_clock::now();
+                const auto remaining_timeout_sec = [&]() -> double {
+                    if (!parsed.has_timeout) return 0.0;
+                    const double elapsed =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_req_start).count();
+                    return parsed.timeout_seconds - elapsed;
+                };
+                const auto deadline_expired = [&]() -> bool {
+                    return parsed.has_timeout && remaining_timeout_sec() <= 0.0;
+                };
+                const auto check_disconnect = [&]() -> bool {
+                    return stop_requested() || xe2::peer_disconnected(cfd);
+                };
+
+                std::call_once(systemone_slots_once, [&] {
+                    systemone_slots = xe2::systemone::build_slot_labels(tok);
+                });
+
+                const ContextBudget cb = compute_context_budget(cfg);
+                std::vector<xe2::systemone::PreparedQuestion> prepared;
+                xe2::systemone::PrepareError prep_err;
+                if (!xe2::systemone::prepare_batch(tok, cfg.model_family, parsed, systemone_slots,
+                                                   cb.effective_max_seq, prepared, prep_err,
+                                                   deadline_expired, check_disconnect)) {
+                    switch (prep_err.kind) {
+                        case xe2::systemone::PrepareErrorKind::Validation422:
+                            send_http_json(cfd, 422, http_status_text(422),
+                                           xe2::systemone::format_validation_error_json(prep_err.details),
+                                           cfg.cors_origin, /*keep_alive=*/false, ts_req_hdr);
+                            return;
+                        case xe2::systemone::PrepareErrorKind::ContextLength400:
+                            send_s1_err(400, prep_err.message, "invalid_request_error", prep_err.code,
+                                        build_context_headers(cb, prep_err.prompt_tokens));
+                            return;
+                        case xe2::systemone::PrepareErrorKind::Render400:
+                            send_s1_err(400, prep_err.message, "invalid_request_error", prep_err.code);
+                            return;
+                        case xe2::systemone::PrepareErrorKind::Unsupported500:
+                            note_failure(prep_err.message);
+                            send_s1_err(500, prep_err.message, "server_error", prep_err.code);
+                            return;
+                        case xe2::systemone::PrepareErrorKind::Timeout504:
+                            send_s1_err(504, prep_err.message, "server_error", prep_err.code);
+                            return;
+                        case xe2::systemone::PrepareErrorKind::Disconnected:
+                        case xe2::systemone::PrepareErrorKind::None:
+                            return;
+                    }
+                }
+
+                const bool any_inference = std::ranges::any_of(
+                    prepared, [](const xe2::systemone::PreparedQuestion& pq) { return pq.needs_inference; });
+
+                if (any_inference && cfg.model_family == "muse_glimmer" && cfg.max_concurrent > 1) {
+                    send_s1_err(400,
+                                "Muse EXL3 batching does not support /v1/systemone full-vocabulary logit scoring "
+                                "(start the server with --max-concurrent 1)",
+                                "invalid_request_error", "invalid_request_error");
+                    return;
+                }
+
+                std::shared_ptr<xe2::HttpMetricsRegistry::Request> metric_request;
+                std::optional<xe2::GpuRequestGate::Lease> lease;
+                if (any_inference) {
+                    metric_request = std::make_shared<xe2::HttpMetricsRegistry::Request>(metrics);
+                    lease.emplace(gpu_gate, cfg.max_concurrent <= 1, cfd, stop_requested);
+                    if (!lease->allowed) return;
+                    if (cfg.max_concurrent <= 1) metric_request->start();
+                }
+
+                std::vector<std::pair<std::string, std::string>> answers;
+                answers.reserve(prepared.size());
+                int64_t total_input_tokens = 0;
+                int total_cached_tokens = 0;
+                int max_prompt_tokens = 0;
+                bool any_prefix_enabled = false;
+                PrefixCacheResult best_prefix_result = PrefixCacheResult::Disabled;
+                std::string inexact_reason;
+
+                for (auto& pq : prepared) {
+                    if (!pq.needs_inference) {
+                        static constexpr double kCertain[1] = {1.0};
+                        answers.emplace_back(pq.spec.id, xe2::systemone::format_answer_json(pq.spec, kCertain));
+                        continue;
+                    }
+                    if (deadline_expired()) {
+                        send_s1_err(504, "request timed out", "server_error", "request_timeout");
+                        return;
+                    }
+                    if (check_disconnect()) return;
+
+                    GenerateRequest greq;
+                    greq.prompt_ids = std::move(pq.prompt_ids);
+                    const int prompt_len = static_cast<int>(greq.prompt_ids.size());
+                    greq.max_tokens = 1;
+                    greq.stop_on_eos = false;
+                    greq.system_prefix_tokens = pq.system_prefix_tokens;
+                    greq.priority_weight = parsed.priority_weight;
+                    greq.sampling = xe2::SamplingParams{};
+                    greq.sampling.score_token_ids = pq.slot_token_ids;
+                    if (parsed.has_timeout) {
+                        const double rem = remaining_timeout_sec();
+                        if (rem <= 0.0) {
+                            send_s1_err(504, "request timed out", "server_error", "request_timeout");
+                            return;
+                        }
+                        greq.sampling.max_generation_seconds = static_cast<float>(std::max(0.001, rem));
+                    }
+                    greq.on_start = [metric_request] {
+                        if (metric_request) metric_request->start();
+                    };
+                    greq.abort_probe = [&]() {
+                        return check_disconnect() || deadline_expired();
+                    };
+
+                    std::vector<double> score_logits;
+                    bool got_logits = false;
+                    GenerateStats st;
+                    try {
+                        st = generate_fn(greq, [&](int32_t, const xe2::TokenLogprobInfo* info) -> bool {
+                            if (!got_logits && info && info->score_logits.size() == pq.slot_token_ids.size()) {
+                                score_logits = info->score_logits;
+                                got_logits = true;
+                            }
+                            // Return true so max_tokens==1 completes cleanly and preserves prefix caches.
+                            return true;
+                        });
+                    } catch (const std::exception& ex) {
+                        if (deadline_expired()) {
+                            send_s1_err(504, "request timed out", "server_error", "request_timeout");
+                            return;
+                        }
+                        note_failure(ex.what());
+                        send_s1_err(500, ex.what(), "server_error", "internal_server_error");
+                        return;
+                    }
+
+                    if (deadline_expired() || st.finish_reason == "timeout") {
+                        send_s1_err(504, "request timed out", "server_error", "request_timeout");
+                        return;
+                    }
+                    if (check_disconnect()) return;
+
+                    std::vector<double> probs;
+                    if (!got_logits || !xe2::systemone::softmax(score_logits, probs)) {
+                        const std::string msg = "Model did not produce finite option logits for question '" +
+                                                pq.spec.id + "'";
+                        note_failure(msg);
+                        send_s1_err(500, msg, "server_error", "model_result_invalid");
+                        return;
+                    }
+
+                    if (st.prompt_tokens <= 0) st.prompt_tokens = prompt_len;
+                    st.completion_tokens = 0; // score-only readout: 0 output tokens
+                    metrics->record(st);
+                    total_input_tokens += st.prompt_tokens;
+                    total_cached_tokens += std::max(0, std::min(st.cached_tokens, st.prompt_tokens));
+                    max_prompt_tokens = std::max(max_prompt_tokens, st.prompt_tokens);
+                    if (st.prefix_result != PrefixCacheResult::Disabled) {
+                        any_prefix_enabled = true;
+                        if (st.prefix_result == PrefixCacheResult::Live ||
+                            (st.prefix_result == PrefixCacheResult::Snapshot &&
+                             best_prefix_result != PrefixCacheResult::Live) ||
+                            best_prefix_result == PrefixCacheResult::Disabled) {
+                            best_prefix_result = st.prefix_result;
+                        }
+                    }
+                    if (inexact_reason.empty() && !st.inexact_reason.empty()) {
+                        inexact_reason = st.inexact_reason;
+                    }
+
+                    answers.emplace_back(pq.spec.id, xe2::systemone::format_answer_json(pq.spec, probs));
+                }
+
+                if (any_inference) metrics->record_success();
+                metric_request.reset();
+                lease.reset();
+
+                std::string extra_hdrs = ts_req_hdr;
+                if (inexact_reason.empty()) {
+                    extra_hdrs += "X-Xe-Exact: true\r\n";
+                } else {
+                    extra_hdrs += "X-Xe-Exact: false\r\nX-Xe-Exact-Reason: " + inexact_reason + "\r\n";
+                }
+                if (any_prefix_enabled) {
+                    extra_hdrs += "X-Xe-Cache-Status: ";
+                    extra_hdrs += prefix_cache_status_str(best_prefix_result);
+                    extra_hdrs += "\r\nX-Xe-Cache-Matched: " + std::to_string(total_cached_tokens) + "\r\n";
+                }
+                extra_hdrs += build_context_headers(cb, max_prompt_tokens);
+
+                const std::string body =
+                    xe2::systemone::format_response_json(cfg.model_id, answers, total_input_tokens);
+                reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive, extra_hdrs) && keep_alive;
                 return;
             }
 
